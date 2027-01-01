@@ -52,12 +52,12 @@ const put = async (k, bytes) => { const x = await seal(bytes); await kv('readwri
 const get = async k => { const x = await kv('readonly', s => s.get(k)); return x && unseal(x).catch(() => undefined); };
 
 // ---------- מצב
-let key, auth, payload, tab = 'plan', day, hiddenAt = 0, syncing = false, again = false, status = '', rates;
+let key, auth, payload, tab = 'plan', day, hiddenAt = 0, syncing = false, again = false, status = '', rates, baht = '100';
 let state = { rev: 0, base: null, trip: null, files: {} };   // files: נתיב -> sha
 const persist = () => put('state', enc.encode(JSON.stringify(state)));
 
 async function api(path, options = {}) {
-  const r = await fetch(API + path, { cache: 'no-store', ...options, signal: AbortSignal.timeout(30000), headers: { Authorization: 'Bearer ' + auth.t, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' } });
+  const r = await fetch(API + path, { cache: 'no-store', ...options, signal: AbortSignal.timeout(options.slow || 30000), headers: { Authorization: 'Bearer ' + auth.t, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' } });
   if (!r.ok) throw Object.assign(new Error('HTTP ' + r.status), { code: r.status });
   return r.json();
 }
@@ -67,15 +67,17 @@ const filePath = p => p.split('/').map(encodeURIComponent).join('/');
 async function sync() {
   if (!key) return;
   if (syncing) { again = true; return; }
-  syncing = true; setStatus('מסנכרן…');
+  const s = state; syncing = true; setStatus('מסנכרן…');
+  const live = () => { if (!key || s !== state) throw Object.assign(new Error('locked'), { locked: true }); };
   try {
     for (let attempt = 0; ; attempt++) {
       const file = await api(repo('/contents/trip.json'));
       const remote = JSON.parse(dec.decode(un64(file.content)));
-      if (remote.rev < state.rev) break;            // תשובה ישנה מהשרת
-      const merged = state.trip ? merge(state.base ?? {}, state.trip, remote.trip) : remote.trip;
-      const changed = !same(merged, state.trip);
-      state.trip = structuredClone(merged);
+      live();
+      if (remote.rev < s.rev) break;            // תשובה ישנה מהשרת
+      const merged = s.trip ? merge(s.base ?? {}, s.trip, remote.trip) : remote.trip;
+      const changed = !same(merged, s.trip);
+      s.trip = structuredClone(merged);
       let rev = remote.rev;
       if (!same(merged, remote.trip)) {
         try {
@@ -83,33 +85,36 @@ async function sync() {
           await api(repo('/contents/trip.json'), { method: 'PUT', body: JSON.stringify({ message: 'עדכון מהטלפון', sha: file.sha, content: b64(enc.encode(JSON.stringify({ rev, trip: merged }))) }) });
         } catch (e) { if ([409, 422].includes(e.code) && attempt < 4) continue; throw e; }
       }
-      state.base = structuredClone(merged); state.rev = rev;
+      live();
+      s.base = structuredClone(merged); s.rev = rev;
       await persist();
       if (changed) render();
       break;
     }
-    await syncFiles();
+    await syncFiles(live);
     setStatus('מעודכן ' + new Date().toLocaleTimeString('he-IL', { hour: '2-digit', minute: '2-digit' }));
   } catch (e) {
-    setStatus(e.code === 401 ? 'החיבור פג. צריך קישור חדש מהמחשב' : e.code ? 'הסנכרון נכשל (' + e.code + ')' : 'בלי חיבור, השינויים נשמרו בטלפון');
+    if (e.locked || !key) again ||= !!key;
+    else setStatus(e.code === 401 ? 'החיבור פג. צריך קישור חדש מהמחשב' : e.code ? 'הסנכרון נכשל (' + e.code + ')' : 'בלי חיבור, השינויים נשמרו בטלפון');
   }
   syncing = false;
   if (again) { again = false; sync(); }
 }
-async function syncFiles() {
+async function syncFiles(live) {
   const tree = (await api(repo('/git/trees/main?recursive=1'))).tree.filter(x => x.type === 'blob' && /^(docs|pages)\//.test(x.path));
   const files = Object.fromEntries(tree.map(x => [x.path, x.sha])), differ = !same(files, state.files);
+  live();
   state.files = files;
   if (differ) { await persist(); if (tab === 'docs') render(); }
   const have = new Set(await kv('readonly', s => s.getAllKeys())), want = new Set(Object.values(files));
   const missing = [...want].filter(s => !have.has('b' + s));
-  for (const [i, sha] of missing.entries()) { setStatus(`מוריד מסמכים ${i + 1}/${missing.length}`); await blob(sha); }
+  for (const [i, sha] of missing.entries()) { setStatus(`מוריד מסמכים ${i + 1}/${missing.length}`); await blob(sha); live(); }
   for (const k of have) if (k[0] === 'b' && !want.has(k.slice(1))) await kv('readwrite', s => s.delete(k));
 }
 async function blob(sha) {
   const saved = await get('b' + sha);
   if (saved) return saved;
-  const bytes = un64((await api(repo('/git/blobs/' + sha))).content);
+  const bytes = un64((await api(repo('/git/blobs/' + sha), { slow: 120e3 })).content);
   await put('b' + sha, bytes); return bytes;
 }
 function setStatus(t) { status = t; const e = document.getElementById('sync'); if (e) e.textContent = t; }
@@ -131,11 +136,11 @@ function gate(error) {
     box.append(...head, h('p', null, 'סרוק את הקוד שבמסך "טלפון" בתוכנה במחשב, או הדבק כאן את הקישור.'), area, err,
       h('button', { class: 'btn', onclick: () => { if (take(area.value)) gate(); else err.textContent = 'זה לא הקישור מהתוכנה.'; } }, 'המשך'));
   } else {
-    const code = h('input', { id: 'code', type: 'password', autocomplete: 'current-password', 'aria-label': 'קוד כניסה' }), go = h('button', { class: 'btn' }, 'כניסה');
+    const code = h('input', { id: 'code', type: 'password', autocomplete: 'current-password', autocapitalize: 'none', autocorrect: 'off', spellcheck: 'false', 'aria-label': 'קוד כניסה' }), go = h('button', { class: 'btn' }, 'כניסה');
     box.append(...head, h('form', { style: { display: 'grid', gap: '14px' }, onsubmit: async e => {
       e.preventDefault(); go.disabled = true; go.textContent = 'פותח…'; err.textContent = '';
       try { await unlock(code.value); } catch (x) { err.textContent = x.name === 'OperationError' ? 'הקוד לא נכון.' : 'הפתיחה נכשלה. נסה שוב.'; go.disabled = false; go.textContent = 'כניסה'; code.select(); }
-    } }, h('p', null, 'קוד כניסה'), code, err, go),
+    } }, h('p', null, 'קוד כניסה'), code, h('label', { class: 'tick' }, h('input', { type: 'checkbox', onchange: e => { code.type = e.target.checked ? 'text' : 'password'; } }), 'הצגת הקוד'), err, go),
       h('button', { class: 'link', onclick: () => { payload = undefined; gate(); } }, 'יש לי קישור חדש'));
   }
   app.replaceChildren(box);
@@ -155,6 +160,7 @@ async function unlock(code) {
   if (saved) state = JSON.parse(dec.decode(saved));
   else if (await kv('readonly', s => s.count())) await kv('readwrite', s => s.clear());  // נשמר עם קוד קודם
   render(); sync(); loadRates();
+  navigator.storage?.persist?.().catch(() => {});   // שהדפדפן לא ימחק את העותק שבטלפון
 }
 
 // ---------- תאריכים. הכול נשמר ב-UTC ומוצג לפי שעון המקום
@@ -194,7 +200,7 @@ function agenda(k) {
   const note = (i, name) => i.info?.find(r => r.title === name)?.text || i.place;
   let flying = false;
   for (const f of flights()) {
-    const z = f.from.timeZone, open = () => { tab = 'book'; render(); };
+    const z = f.from.timeZone, open = () => { tab = 'book'; render(); document.getElementById('flight-' + f.id)?.scrollIntoView(); };
     if (dayKey(f.departure, z) === k) flying = true;
     if (travel(f)) add(addMin(arrive(f), -travel(f)), z, 'לצאת לשדה התעופה', f.from.name, false, open);
     add(arrive(f), z, 'להיות בשדה התעופה', f.from.name + (f.from.terminal ? ', טרמינל ' + f.from.terminal : ''), false, open);
@@ -206,8 +212,8 @@ function agenda(k) {
   for (const e of entries) rows.push({ time: e.time, title: e.title, detail: e.detail, book: e.book, hot: e.book, open: () => editEntry(k, e) });
   for (const i of booked) {
     if (i.kind === 'attraction') { add(i.start, TH, i.title, i.notes || i.place, true, () => editItem(i)); continue; }
-    if (dayKey(i.start) === k && !entries.some(e => e.kind === 'checkin')) rows.push({ time: '14:00', title: 'צ׳ק-אין: ' + i.title, detail: note(i, 'צ׳ק-אין') });
-    if (i.end && dayKey(i.end) === k && !entries.some(e => e.kind === 'checkout')) rows.push({ time: '11:00', title: 'צ׳ק-אאוט: ' + i.title, detail: note(i, 'צ׳ק-אאוט') });
+    if (dayKey(i.start) === k && !entries.some(e => e.kind === 'checkin')) rows.push({ time: '14:00', title: 'צ׳ק-אין: ' + i.title, detail: note(i, 'צ׳ק-אין'), open: () => editItem(i) });
+    if (i.end && dayKey(i.end) === k && !entries.some(e => e.kind === 'checkout')) rows.push({ time: '11:00', title: 'צ׳ק-אאוט: ' + i.title, detail: note(i, 'צ׳ק-אאוט'), open: () => editItem(i) });
   }
   return rows.sort((a, b) => mins(a.time) - mins(b.time));
 }
@@ -292,14 +298,14 @@ const editFlight = f => sheet(f.airline + ' ' + f.number, [{ k: 'gate', label: '
 const link = url => { const s = (url || '').trim(); if (!s) return; try { const u = new URL(s.includes('://') ? s : 'https://' + s); if (/^https?:$/.test(u.protocol)) return h('a', { class: 'btn', href: u.href, target: '_blank', rel: 'noopener noreferrer' }, 'קישור'); } catch {} };
 function info(rows) {
   return rows?.length && h('details', null, h('summary', null, `כל הפרטים (${rows.length})`), rows.map(r => {
-    const code = r.copy && h('p', { class: 'copy', dir: 'auto' }, r.secret ? '••••' : r.copy);
-    return h('div', { class: 'info' }, h('h3', null, r.title), h('p', { class: 'dim' }, r.text), code,
+    const short = r.copy && r.copy.length < 40 && !r.copy.includes('\n'), code = r.copy && h('bdi', null, r.secret ? '••••' : r.copy), line = r.copy && h('p', { class: 'copy', dir: short ? undefined : 'auto', style: { 'white-space': 'pre-line' } }, short ? code : code.textContent);
+    return h('div', { class: 'info' }, h('h3', null, r.title), h('p', { class: 'dim' }, r.text), line,
       r.copy && h('div', { class: 'row wrap' }, r.secret && h('button', { class: 'btn', onclick: () => { code.textContent = r.copy; } }, 'הצגת הקוד'), h('button', { class: 'btn', onclick: () => copy(r.copy) }, 'העתקה')));
   }));
 }
 const docButtons = names => names.filter(Boolean).filter(n => state.files['docs/' + n.normalize('NFC')]).map(n => h('button', { class: 'btn', onclick: () => openDoc(n.normalize('NFC')) }, docLabel(n)));
 const docLabel = n => { const s = n.replace(/\.[^.]+$/, '').split(' - '); return s.length > 1 ? s.at(-1) : 'המסמך'; };
-const facts = o => h('dl', null, Object.entries(o).filter(x => x[1]).map(([a, b]) => h('div', null, h('dt', null, a), h('dd', null, h('bdi', null, b)))));
+const facts = o => h('dl', null, Object.entries(o).filter(x => x[1]).map(([a, b]) => h('div', { class: String(b).length > 12 && !String(b).includes(' ') && 'long' }, h('dt', null, a), h('dd', null, h('bdi', null, b)))));
 
 const views = {
   plan() {
@@ -317,8 +323,8 @@ const views = {
   },
   book() {
     return [h('h2', null, 'טיסות'), flights().map(f => {
-      const a = f.from.timeZone, b = f.to.timeZone, side = (p, d, z) => h('div', null, h('b', { class: 'num' }, hm(d, z)), p.city + ' ', h('bdi', null, p.code), h('p', { class: 'dim small' }, p.terminal && 'טרמינל ' + p.terminal));
-      return h('div', { class: 'card' }, h('div', { class: 'row' }, h('h3', null, h('bdi', null, f.airline + ' ' + f.number)), h('span', { class: 'dim' }, nice(f.departure, a))),
+      const a = f.from.timeZone, b = f.to.timeZone, side = (p, d, z) => h('div', null, h('b', { class: 'num' }, hm(d, z)), d === f.arrival && dayKey(d, z) !== dayKey(f.departure, a) && h('p', { class: 'tag' }, nice(d, z)), p.city + ' ', h('bdi', null, p.code), h('p', { class: 'dim small' }, p.terminal && 'טרמינל ' + p.terminal));
+      return h('div', { class: 'card', id: 'flight-' + f.id, style: { 'scroll-margin-top': '90px' } }, h('div', { class: 'row wrap' }, h('h3', null, h('bdi', null, f.airline + ' ' + f.number)), h('span', { class: 'dim date' }, nice(f.departure, a))),
         h('div', { class: 'fly' }, side(f.from, f.departure, a), h('span', { class: 'dim', 'aria-hidden': 'true' }, '←'), side(f.to, f.arrival, b)),
         facts({ 'לצאת לשדה': travel(f) && hm(addMin(arrive(f), -travel(f)), a), 'להיות בשדה': hm(arrive(f), a), 'שער': f.gate || 'יתעדכן', 'מושב': f.seat, 'כבודה': f.baggage, 'ארוחה': f.meal, 'קוד הזמנה': f.bookingCode, 'מספר כרטיס': f.ticketNumber }),
         h('div', { class: 'row wrap' }, h('button', { class: 'btn main', onclick: () => editFlight(f) }, 'שער ומושב'), f.bookingCode && h('button', { class: 'btn', onclick: () => copy(f.bookingCode) }, 'העתקת הקוד'), docButtons([f.boardingPass, f.document, f.receipt])), info(f.info));
@@ -351,12 +357,12 @@ const views = {
     const usd = l => l.reduce((s, x) => { const r = { USD: 1, ...rates }[x.currency]; return s === undefined || !r ? undefined : s + x.amount / r; }, 0);
     const total = (t, l) => { const u = usd(l); return h('div', { class: 'card' }, h('p', { class: 'dim' }, t), h('p', { class: 'num', style: { 'font-size': '32px', 'font-weight': '700' } }, u === undefined ? 'צריך אינטרנט לשער' : money(u, 'USD')), u !== undefined && rates && h('p', { class: 'dim num' }, 'בערך ' + money(u * rates.ILS, 'ILS', 0))); };
     const rows = l => h('div', { class: 'card' }, l.length ? l.map(x => h('button', { class: 'row line', style: { display: 'flex' }, disabled: !x.edit, onclick: x.edit }, h('bdi', null, x.title), h('b', { class: 'num' }, money(x.amount, x.currency)))) : h('p', { class: 'dim' }, 'עוד ריק.'));
-    const from = h('input', { id: 'baht', inputmode: 'decimal', value: '100' }), out = h('p', { class: 'num', style: { 'font-size': '20px', 'font-weight': '600' } });
+    const from = h('input', { id: 'baht', inputmode: 'decimal', value: baht }), out = h('p', { class: 'num', style: { 'font-size': '20px', 'font-weight': '600' } });
     const calc = () => { const n = Number(from.value.replace(/,/g, '')); out.textContent = rates && Number.isFinite(n) ? `${money(n / rates.THB * rates.ILS, 'ILS')} · ${money(n / rates.THB, 'USD')}` : ''; };
-    from.addEventListener('input', calc); calc();
+    from.addEventListener('input', () => { baht = from.value; calc(); }); calc();
     return [h('h2', null, 'שולם עד עכשיו'), total('סך הכול', paid), rows(paid), h('button', { class: 'btn main', onclick: () => editExpense() }, 'הוספת הוצאה'),
       h('h2', null, 'הכסף לטיול'), total('סך הכול', list('funds')), rows(list('funds').map(f => ({ ...f, title: 'אצל ' + f.holder, edit: () => editFund(f) }))), h('button', { class: 'btn', onclick: () => editFund() }, 'הוספת סכום'),
-      rates && [h('h2', null, 'כמה זה בשקלים?'), h('div', { class: 'card' }, h('label', { for: 'baht', style: { margin: '0 0 8px' } }, 'סכום בבהט', from), out, h('p', { class: 'dim small' }, 'לפי שער ' + rates.date))]];
+      rates && [h('h2', null, 'כמה זה בשקלים?'), h('div', { class: 'card' }, h('label', { for: 'baht', style: { margin: '0 0 8px' } }, 'סכום בבהט', from), out, h('p', { class: 'dim small' }, 'לפי שער מ-' + rates.date.split('-').reverse().map(Number).join('.')))]];
   },
   docs() {
     const notes = Object.fromEntries(Object.entries(T().documentNotes || {}).map(([k, v]) => [k.normalize('NFC'), v]));
@@ -368,6 +374,22 @@ const views = {
   }
 };
 const MIME = { pdf: 'application/pdf', jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', heic: 'image/heic', md: 'text/plain', csv: 'text/csv', txt: 'text/plain' };
+const inline = s => s.split(/\*\*(.+?)\*\*/).map((x, i) => i % 2 ? h('b', null, x.replace(/`/g, '')) : x.replace(/`/g, ''));
+function marked(text) {
+  let head;
+  return text.split(/\r?\n/).map(raw => {
+    const s = raw.trim(), title = s.match(/^(#+) (.*)/), dot = s.match(/^[-*] (.*)/);
+    if (!s.startsWith('|')) head = undefined;
+    if (!s || /^-{3,}$/.test(s) || /^\|[-| :]+\|$/.test(s)) return;
+    if (title) return h(title[1].length < 3 ? 'h2' : 'h3', null, inline(title[2]));
+    if (s.startsWith('|')) { if (!head) { head = true; return; } const [a, ...rest] = s.slice(1, -1).split('|').map(x => x.trim()); return h('p', { class: 'say' }, h('b', null, a), ': ', inline(rest.join(', '))); }
+    return h('p', { class: 'say' + (dot ? ' dot' : '') }, inline(dot ? dot[1] : s));
+  }).filter(Boolean);
+}
+const table = text => text.replace(/^\uFEFF/, '').split(/\r?\n/).slice(1).filter(Boolean).map(row => {
+  const c = [...row.matchAll(/(?:^|,)(?:"((?:[^"]|"")*)"|([^,]*))/g)].map(m => (m[1] ?? m[2] ?? '').replace(/""/g, '"'));
+  return h('div', { class: 'card' }, h('h3', null, h('bdi', null, c[0])), c.slice(1).filter(Boolean).map(x => h('p', { class: 'dim small' }, h('bdi', null, x))));
+});
 async function openDoc(name) {
   const urls = [], ext = name.split('.').pop().toLowerCase(), sha = state.files['docs/' + name], hold = h('div', null, h('p', { class: 'dim' }, 'פותח…'));
   const url = (bytes, type) => { const u = URL.createObjectURL(new Blob([bytes], { type })); urls.push(u); return u; };
@@ -380,7 +402,7 @@ async function openDoc(name) {
     save.onclick = () => { if (navigator.canShare?.({ files: [file] })) navigator.share({ files: [file] }).catch(() => {}); else h('a', { href: url(bytes, type), download: name }).click(); };
     const pages = Object.keys(state.files).filter(p => p.startsWith(`pages/${sha}/`)).sort((a, b) => parseInt(a.split('/')[2]) - parseInt(b.split('/')[2]));
     if (type.startsWith('image/')) hold.replaceChildren(h('img', { src: url(bytes, type), alt: name }));
-    else if (type.startsWith('text/')) hold.replaceChildren(h('pre', { dir: 'auto' }, dec.decode(bytes)));
+    else if (type.startsWith('text/')) hold.replaceChildren(...(ext === 'md' ? marked(dec.decode(bytes)) : ext === 'csv' ? table(dec.decode(bytes)) : [h('pre', { dir: 'auto' }, dec.decode(bytes))]));
     else if (pages.length) { const all = []; for (const p of pages) all.push(h('img', { src: url(await blob(state.files[p]), 'image/jpeg'), alt: 'עמוד ' + (all.length + 1) })); hold.replaceChildren(...all); }
     else hold.replaceChildren(h('p', null, 'לצפייה לחץ "שיתוף או שמירה". התצוגה כאן תופיע אחרי הסנכרון הבא במחשב.'));
   } catch { hold.replaceChildren(h('p', null, 'המסמך עוד לא ירד לטלפון. צריך אינטרנט.')); }
@@ -390,7 +412,7 @@ async function upload(file) {
   const dot = file.name.lastIndexOf('.'), stem = (dot > 0 ? file.name.slice(0, dot) : file.name).replace(/[\/\\:]/g, '-').replace(/^\.+/, '').normalize('NFC') || 'מסמך', ext = dot > 0 ? file.name.slice(dot) : '';
   let name = stem + ext; for (let n = 2; state.files['docs/' + name]; n++) name = `${stem} ${n}${ext}`;
   toast('מעלה…');
-  try { await api(repo('/contents/' + filePath('docs/' + name)), { method: 'PUT', body: JSON.stringify({ message: 'מסמך מהטלפון', content: b64(new Uint8Array(await file.arrayBuffer())) }) }); toast('המסמך נוסף'); sync(); }
+  try { await api(repo('/contents/' + filePath('docs/' + name)), { method: 'PUT', slow: 180e3, body: JSON.stringify({ message: 'מסמך מהטלפון', content: b64(new Uint8Array(await file.arrayBuffer())) }) }); toast('המסמך נוסף'); sync(); }
   catch { toast('ההעלאה נכשלה. צריך אינטרנט.'); }
 }
 async function loadRates() {
@@ -408,11 +430,13 @@ function render() {
   const old = document.querySelector('main'), keep = old?.dataset.tab === tab + (day || ''), y = scrollY, opened = keep ? [...old.querySelectorAll('details')].map(d => d.open) : [], x = old?.querySelector('.days')?.scrollLeft;
   const main = h('main', null, T() ? views[tab]() : h('p', null, 'מוריד את הטיול…'));
   main.dataset.tab = tab + (day || '');
+  const typing = document.activeElement?.id === 'baht' && tab === 'money';
   app.replaceChildren(h('header', null, h('h1', null, TABS[tab]), h('button', { id: 'sync', onclick: sync }, status)), main,
     h('nav', null, Object.entries(TABS).map(([k, t]) => h('button', { 'aria-current': k === tab && 'page', onclick: () => { tab = k; render(); } }, icon(ICON[k]), t))));
   main.querySelectorAll('details').forEach((d, i) => { d.open = !!opened[i]; });
   const strip = main.querySelector('.days');
-  if (strip) { if (x !== undefined) strip.scrollLeft = x; strip.querySelector('[aria-pressed=true]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' }); }
+  if (strip) { if (keep) strip.scrollLeft = x; else strip.querySelector('[aria-pressed=true]')?.scrollIntoView({ block: 'nearest', inline: 'center' }); }
+  if (typing) document.getElementById('baht')?.focus({ preventScroll: true });
   scrollTo(0, keep ? y : 0);
 }
 
@@ -420,6 +444,12 @@ document.addEventListener('visibilitychange', () => {
   if (document.hidden) { hiddenAt = Date.now(); return; }
   if (key && Date.now() - hiddenAt > LOCK_AFTER) gate(); else sync();
 });
+const fit = () => {
+  const v = visualViewport, kb = Math.max(0, innerHeight - v.height - v.offsetTop), open = v.scale < 1.05 && innerHeight - v.height > 120;
+  document.documentElement.style.setProperty('--vh', open ? v.height + 'px' : '100dvh');
+  document.documentElement.style.setProperty('--kb', open ? kb + 'px' : '0px');
+};
+if (window.visualViewport) { visualViewport.addEventListener('resize', fit); visualViewport.addEventListener('scroll', fit); }
 addEventListener('online', sync);
 addEventListener('hashchange', () => { if (take(location.hash)) gate(); });
 setInterval(() => { if (!document.hidden) sync(); }, 60e3);
